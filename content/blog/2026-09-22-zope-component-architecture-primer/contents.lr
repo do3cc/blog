@@ -1,0 +1,307 @@
+title: A primer on the Zope Component Architecture
+---
+_hidden: no
+---
+pub_date: 2026-09-22
+---
+author: Patrick Gerken
+---
+twitter_handle: do3cc
+---
+body:
+
+## 1. What is the Zope Component Architecture
+
+In 2001, the Zope community started to build a component architecture. 
+The first stable version became available in 2004. 
+In 2007, the core components got extracted as the Zope Toolkit so that one can use the ZCA outside of the Zope 3 application server.
+
+The Zope 3 application server never took off, but the Zope Toolkit lives on in Zope and Plone.
+
+When the ZCA started, Python 2.1/2.2 was the current version. 
+There were no decorators, abstract base classes, the PEP 443 dispatch functionality or any of the typing features. 
+So whenever you see something and wonder, why didn't they "just" use X, X probably didn't exist back then.
+
+## 2. Advantages of a component architecture
+
+So, why would you want to use a component architecture?
+
+1. *Decoupling*: Write a Plone extension that works within Plone without Plone needing to know or understand your extension.
+2. *Multiple implementations*: You can create a special view for news items in a specific folder without having to change the news item code.
+3. *Open/closed principle*: The previous example is also usable here. The original view is closed for modification, but open to extension. You don't modify the original view, but you extend the functionality of news items from the outside by providing a new view.
+4. *Testability*: A component that does not depend on concrete implementations of other things can be easily tested. A view that shows a list of articles from a catalog and does not depend on a specific catalog could be tested with a simpler catalog.
+5. *Discoverability*: Interfaces make it explicit how you expect others to use your component.
+6. *Composability*: Compose new content types by combining multiple components. This is the core idea of Dexterity [behaviors](https://training.plone.org/mastering-plone/behaviors_1.html)!
+
+These are the promises of a component architecture.
+
+## 3. A high level overview
+
+I have spent quite a bit of time writing a dry explanation of each component. 
+I wanted to be correct and exact, which made the text drier and drier. 
+But this blog post is not meant as a replacement for documentation. 
+I want to help you to gain an intuitive understanding of the concepts.
+
+The Zope Component Architecture can be intimidating to people who are unfamiliar with the theoretical concepts behind them, but it also can catch people with formal training off guard, because some things are named after concepts that raise a few expectations that the ZCA does not meet.
+The ZCA introduces the concepts of utilities, adapters and multiadapters, subscription adapters and handlers. 
+You get these components from a site manager, the component registry. Internally, it holds separate registries for adapters and utilities.
+
+A site manager registers components under a complex key. 
+A key consists of the interfaces of the objects you pass in (none for utilities), the marker interface you ask for, and a name.
+The name is a string and if you omit it, the name is empty.
+
+When a Plone site is running, there are already two site managers. 
+The ZCA provides a global site manager. It creates components during startup, which are globally available.
+Each Plone site creates its own local site manager, which persists components into the database. 
+
+When you ask for a site manager with `getSiteManager()`, some magic ensures you get the correct local site manager.
+
+When you ask for a component that the local site manager does not know, it will look it up at the next site manager, which is usually the global site manager.
+
+The marker interface is just a class with `zope.interface.Interface` as a baseclass and in the context of the ZCA it doesn't matter what you define in the interface class. 
+There is no promise and it is often not the case that the object you get back implements that interface.
+
+The lookup is complex. Interface subclasses are taken into consideration. 
+A utility registered for an `IBrowserRequest` would be returned if you ask for a utility with the marker interface `IHTTPRequest`, because the `IBrowserRequest` is just a more specialised `IHTTPRequest`. 
+Also, as mentioned earlier, if the current site manager doesn't find a component, it will look the component up in a higher site manager.
+
+#### Utility
+
+The simplest component is the utility. A utility does not interact with a context. Its behaviour does not change. Because of these properties, a utility can be and is a singleton:
+an object that only gets created once.
+Common utilities are unique ID generators, or vocabularies, for example for a state selector. 
+Since states differ between each country, you register multiple vocabularies and use the country name as the utility name.
+```python
+    states = queryUtility(IStateDict, name="germany")
+```
+
+This either gives you a component that represents the German states, or `None`, because nobody wrote that component yet.
+A good walkthrough on how to write utilities is shown in the [Mastering Plone Registry](https://training.plone.org/mastering-plone/registry.html) chapter.
+
+#### Adapter
+
+The Gang of Four book on design patterns gave us the Adapter pattern.
+It is debatable whether it even makes sense to implement the Adapter pattern in Python. However, the way the ZCA uses its adapter components, it is more like an implementation of the Strategy pattern, or like Python's `singledispatch` with names.
+The idea of the Strategy pattern is that you write multiple implementations of something that can be interacted with in the same way and choose which implementation to use at runtime.
+
+Here is a concrete example:
+You are writing an extension that allows editors to publish news items to various social media platforms.
+People often customise news items and social media platforms get added all the time.
+
+So we implement multiple strategies, one for each social media platform. Each strategy is implemented by one adapter.
+First you create a marker interface, `INewsItemToSocialMedia` or similar.
+Next, you write a single implementation for the social media platform Mastodon.
+
+To use all of this, you need to create a view.
+In the view, you search for all adapters registered for `INewsItem` content and your `INewsItemToSocialMedia` marker interface. 
+For each matching adapter you query the name under which it got registered and use that as a key in a list to choose the adapter.
+When the user sends the request to submit the news item to Mastodon, you request the adapter for the news item the user is on, the `INewsItemToSocialMedia` marker interface and the name `mastodon`.
+```python
+    def available_platforms(self):
+        """Names of all registered adapters for publishing news items to social media platforms"""
+        # This creates adapters while querying for them. Let's hope the providers load lazily
+        return [
+            name
+            for name, _adapter in getAdapters(
+                (self.context,), INewsItemToSocialMedia
+            )
+        ]
+
+    def publish(self, platform):
+        publisher = queryAdapter(
+            self.context, INewsItemToSocialMedia, name=platform
+        )
+        if publisher is None:
+            raise ValueError(f"No publisher registered for {platform!r}")
+        publisher.send()
+```
+
+A good walkthrough on how to write adapters is shown in the [Mastering Plone Behaviors](https://training.plone.org/mastering-plone/behaviors_1.html) chapter.
+
+#### Multiadapter
+
+The next component is the multiadapter. An adapter gets registered with a single marker interface and a name, for an object implementing a specific interface. The multiadapter gets registered for multiple objects implementing specific interfaces.
+The classic example is the `BrowserView` object. The view is a multiadapter that adapts both the context and the request. So you can have one browser view for news items and a completely independent view for a folder.
+
+When I co-wrote the Mastering Plone training, it covered browser views. Today you can avoid them with more modern approaches, and the stock training no longer talks about them at all! It seems my knowledge of arcane Zope technology slowly drifts into the void. Just like my hair. The [Views chapter for the Classic UI](https://6.docs.plone.org/classic-ui/views.html) still shows them though.
+
+#### The rest
+
+Now there are two more things that are variants of the above components.
+Subscription adapters are like unnamed adapters, but you can register more than one adapter for an object and an interface. The lookup method will always return all of them and not just one.
+They are rarely used.
+
+Handlers are similar to adapters, but they don't return an object. 
+Instead, the handler does its work when it is invoked.
+You often encounter handlers for event handling.
+
+#### Local vs global
+
+All these components need to be known. For this we have local and global site managers. Their registries are dictionaries, but on steroids.
+Every Plone site has a local site manager and its components are persistent and stored in the Zope database.
+Persistent components get added via GenericSetup. At the time of writing, the Plone 6 documentation has no chapter on it yet. There is a [draft in an open pull request](https://github.com/plone/documentation/pull/1757), and the [Plone 5 chapter](https://github.com/plone/documentation/blob/5.2-myst/5.2-myst/develop/addons/components/genericsetup.md) still exists.
+The global site manager gets built on each start up of Plone and its entries are registered while the ZCML configuration is processed.
+
+
+## 4. Introspection
+
+The Mastering Plone documentation does an excellent job of explaining how to register and use utilities, adapters, multiadapters, subscription adapters and handlers.
+Here I want to go into the gory details on introspection if things aren't working the way you expect them to work.
+
+If you are not sure if an adapter, multiadapter or utility exists, you can query for it. This will return `None` instead of throwing an error. Instead of calling `getX`, you call `queryX`.
+
+That was only the surface. Now for real introspection: which adapters and utilities do we even have?
+As a start, we need to get our site managers. While the `getX` functions will look at all relevant site managers, for the introspection we need to look into each site manager on our own.
+
+There is the global site manager. It gets initialised on each start up via ZCML configuration. As soon as a component is no longer registered via ZCML, it is gone on the next start.
+
+The other site managers are the local site managers that persist their configuration.
+Components of local site managers usually get registered once via GenericSetup. If the configuration is gone, the registration of the component will still be stored in the database. It needs to be explicitly removed.
+If you miss a component, the GenericSetup profile probably wasn't loaded.
+
+During normal operation, a bit of magic happens, and when a request comes in, a thread local variable stores the most local site.
+
+If you are using the debugger, however, the magic doesn't happen, and you must execute the magic itself. You may know it from the Mastering Plone documentation:
+
+```shell
+   $ uv run zconsole debug instance/etc/zope.conf 
+   >>> from zope.component import getGlobalSiteManager, getSiteManager
+   >>> from zope.component.hooks import setSite
+   >>> setSite(app.Plone)
+   >>> local_sm = getSiteManager()
+   >>> global_sm = getGlobalSiteManager()
+   >>> local_sm != global_sm
+   True
+```
+
+Now that we have our site managers, let's have a look at all registered utilities:
+
+```shell
+   $ uv run zconsole debug instance/etc/zope.conf 
+   >>> from zope.component import getGlobalSiteManager, getSiteManager
+   >>> from zope.component.hooks import setSite
+   >>> from zope.schema.interfaces import IVocabularyFactory
+   >>> setSite(app.Plone)
+   >>> local_sm= getSiteManager()
+   >>> global_sm = getGlobalSiteManager()
+   >>> for reg in local_sm.registeredUtilities():
+   ...     print(reg.name or "(unnamed)", "->", reg.provided)
+   >>> for reg in global_sm.registeredUtilities():
+   ...     print(reg.name or "(unnamed)", "->", reg.provided)
+
+   This gives us ALL utilities, which might be a bit intimidating.
+   If you remember, utilities can have a name. 
+   Since often you use utilities for vocabularies, here is how you look up all vocabularies only:
+  
+   >>> for name, utility in local_sm.getUtilitiesFor(IVocabularyFactory):
+   ...     print(name)
+```
+
+Introspection for adapters and multiadapters is a bit different.
+
+```shell
+   $ uv run zconsole debug instance/etc/zope.conf 
+   >>> from zope.component import getGlobalSiteManager, getSiteManager
+   >>> from zope.component.hooks import setSite
+   >>> from zope.schema.interfaces import IVocabularyFactory
+   >>> setSite(app.Plone)
+   >>> local_sm= getSiteManager()
+   >>> global_sm = getGlobalSiteManager()
+   >>> for reg in local_sm.registeredAdapters():
+   ...     print(reg.name or "(unnamed)", "->", reg.provided, " for ", str(reg.required))
+   >>> for reg in global_sm.registeredAdapters():
+   ...     print(reg.name or "(unnamed)", "->", reg.provided, " for ", str(reg.required))
+
+   This is not very practical. How about getting all views registered for a Plone site?
+
+   >>> from zope.publisher.interfaces.browser import IDefaultBrowserLayer
+   >>> from zope.interface import Interface, providedBy
+   >>> for name, factory in global_sm.adapters.lookupAll((providedBy(app.Plone), IDefaultBrowserLayer), Interface):
+   ...     print(name or "(unnamed)", "->", factory)
+```
+
+The call for views is a bit complicated. Let's unwrap it.
+We are asking for multiadapters, in this case ones that adapt two objects. `lookupAll` takes two arguments. The first is a tuple with one item per object, and each item describes that object by the interfaces it provides. The second is the interface we want the adapters to provide.
+
+The first object is the context. I don't name its interfaces myself; `providedBy(app.Plone)` asks the object which interfaces it provides. This could be a news item, but I went with the Plone site instead.
+
+The second object is the request. Here I pass the interface `IDefaultBrowserLayer` directly. Browser views are registered for this layer by default. A registration only matches if what you pass is the required interface or something more specific, so a more general interface such as `IHTTPRequest` would not find them.
+
+You can also ask a request object, just like the context. The debugger has no real request, so we create one first:
+
+```shell
+   >>> from Testing.makerequest import makerequest
+   >>> app = makerequest(app)
+   >>> for name, factory in global_sm.adapters.lookupAll((providedBy(app.Plone), providedBy(app.REQUEST)), Interface):
+   ...     print(name or "(unnamed)", "->", factory)
+```
+
+Add-ons often register their views for their own browser layer. Neither example above finds those. `plone.app.contenttypes`, for example, registers the view for news items on its own layer. To find it, describe a request that provides both layers, and ask about a news item as the context:
+
+```shell
+   >>> from zope.interface import Declaration
+   >>> from plone.app.contenttypes.interfaces import INewsItem, IPloneAppContenttypesLayer
+   >>> request_spec = Declaration(IPloneAppContenttypesLayer, IDefaultBrowserLayer)
+   >>> for name, factory in global_sm.adapters.lookupAll((INewsItem, request_spec), Interface):
+   ...     print(name or "(unnamed)", "->", factory)
+```
+
+On a real web request, Plone marks the request with the layers of all installed add-ons. In the debugger you have to do that yourself:
+
+```shell
+   >>> from plone.browserlayer.utils import registered_layers
+   >>> from zope.interface import directlyProvidedBy, directlyProvides
+   >>> directlyProvides(app.REQUEST, *registered_layers(), *directlyProvidedBy(app.REQUEST))
+```
+
+After this, run the `providedBy(app.REQUEST)` loop again, and it includes the add-on views.
+
+Then why is the second argument `Interface`? We are looking for adapters that don't make any specific promise as to what they implement. We want to get a `BrowserView`, but we don't say so, because when you register a browser view via ZCML, it is not registered as a multiadapter providing a `BrowserView`!
+I have no answer as to why this is.
+
+Subscription adapters and handlers are quite similar to the normal adapters:
+
+```shell
+   $ uv run zconsole debug instance/etc/zope.conf 
+   >>> from zope.component import getGlobalSiteManager, getSiteManager
+   >>> from zope.component.hooks import setSite
+   >>> from zope.schema.interfaces import IVocabularyFactory
+   >>> setSite(app.Plone)
+   >>> local_sm= getSiteManager()
+   >>> global_sm = getGlobalSiteManager()
+   >>> for reg in global_sm.registeredSubscriptionAdapters():
+   ...     print(reg.required, reg.provided, reg.factory)
+   >>> for reg in global_sm.registeredHandlers():
+   ...     print(reg.required, reg.handler)
+   
+   This is not very practical. How about getting all handlers for a Plone site when the Plone site gets modified?
+
+   >>> from zope.lifecycleevent import ObjectModifiedEvent
+   >>> from zope.interface import providedBy
+   >>> event = ObjectModifiedEvent(app.Plone)
+   >>> for function in global_sm.adapters.subscriptions((providedBy(app.Plone), providedBy(event)), None):
+   ...     print("Function: ", function)
+```
+
+
+## 5. Critique
+
+Given that interfaces as descriptions of object capabilities are largely ignored, we lose a few advantages of a component architecture in the context of Plone.
+
+Testability, decoupling, multiple implementations and composability are harder because you cannot tell from the registration and interfaces what your components need to implement.
+
+Your component may fail during runtime, because somewhere in the code is a hidden assumption about the component that you weren't aware of which isn't made explicit anywhere.
+
+I've at least once abandoned a package for a project because it used new types of components extensively, but without good documentation and with interfaces that it used, while still relying on undocumented methods.
+Without a bit of rigour, you end up with spaghetti code, just a bit more complex.
+
+The ZCA works well in Plone, as it is used sparingly and often nearly out of sight for developers who build extensions or sites.
+
+If you build something new, first try to use Python package plugins, have a look at `stevedore` for some high level functionality on top.
+
+The ZCA will be with us for a while, so I hope this helps you find your way around it.
+
+---
+summary: An introduction to the Zope Component Architecture: what utilities, adapters, multiadapters, subscription adapters and handlers are for, how to inspect them when something doesn't work as expected, and where the design falls short.
+---
+categories: python
